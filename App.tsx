@@ -1,7 +1,8 @@
-import React, {type ElementRef, useCallback, useRef, useState} from 'react';
+import React, {type ElementRef, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -9,6 +10,7 @@ import {
   RefreshControl,
   SafeAreaView,
   ScrollView,
+  SectionList,
   StyleSheet,
   Text,
   TextInput,
@@ -16,7 +18,46 @@ import {
   View,
 } from 'react-native';
 
+import {initializeApp} from 'firebase/app';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getFirestore,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+
+// Firebase Console -> Project settings -> Your apps (Web) kısmından kendi bilgilerinle güncelle
+const firebaseConfig = {
+  apiKey: 'SENIN_API_KEY',
+  authDomain: 'SENIN_PROJECT_ID.firebaseapp.com',
+  projectId: 'SENIN_PROJECT_ID',
+  storageBucket: 'SENIN_PROJECT_ID.appspot.com',
+  messagingSenderId: 'SENIN_SENDER_ID',
+  appId: 'SENIN_APP_ID',
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+type ActiveTab = 'w9_10' | 'w11' | 'w12';
 type RiskLevel = 'High' | 'Medium';
+type CatalogRisk = 'Yüksek Risk' | 'Orta Risk' | 'Güvenli';
 
 interface AllergenEntry {
   id: string;
@@ -38,9 +79,72 @@ interface ProductResult {
   allergens: string[];
 }
 
+interface CatalogProduct {
+  id: string;
+  name: string;
+  brand: string;
+  barcode: string;
+  allergens: string[];
+  risk: CatalogRisk;
+}
+
+interface FirestoreRecord {
+  id: string;
+  productName: string;
+  allergenNote: string;
+  isSafe: boolean;
+  userId: string;
+}
+
 type TextInputInstance = ElementRef<typeof TextInput>;
 
+const CATALOG_PRODUCTS: CatalogProduct[] = [
+  {
+    id: 'c1',
+    name: 'Fındıklı Sütlü Çikolata',
+    brand: 'PureChoco',
+    barcode: '869000010001',
+    allergens: ['Süt', 'Fındık', 'Soya Lesitini'],
+    risk: 'Yüksek Risk',
+  },
+  {
+    id: 'c2',
+    name: 'Tam Buğday Kraker',
+    brand: 'FitBite',
+    barcode: '869000010002',
+    allergens: ['Gluten', 'Susam'],
+    risk: 'Orta Risk',
+  },
+  {
+    id: 'c3',
+    name: 'Şekersiz Yulaf Sütü',
+    brand: 'BioDrink',
+    barcode: '869000010003',
+    allergens: ['Eser miktarda gluten içerebilir'],
+    risk: 'Orta Risk',
+  },
+  {
+    id: 'c4',
+    name: 'Organik Elma Püresi',
+    brand: 'NatureBaby',
+    barcode: '869000010004',
+    allergens: ['Alerjen bulunamadı'],
+    risk: 'Güvenli',
+  },
+  {
+    id: 'c5',
+    name: 'Katkısız Badem Ezmesi',
+    brand: 'NutPure',
+    barcode: '869000010005',
+    allergens: ['Badem (Sert Kabuklu Yemiş)'],
+    risk: 'Yüksek Risk',
+  },
+];
+
 export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('w9_10');
+
+  // --- 9. & 10. HAFTA STATE'LERİ ---
   const nameInputRef = useRef<TextInputInstance>(null);
   const barcodeInputRef = useRef<TextInputInstance>(null);
 
@@ -55,6 +159,86 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+
+  // --- 11. HAFTA STATE'LERİ (FlatList + Arama + SectionList) ---
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const filteredCatalog = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) {
+      return CATALOG_PRODUCTS;
+    }
+    return CATALOG_PRODUCTS.filter(
+      item =>
+        item.name.toLowerCase().includes(q) ||
+        item.brand.toLowerCase().includes(q) ||
+        item.barcode.includes(q) ||
+        item.allergens.some(a => a.toLowerCase().includes(q)),
+    );
+  }, [searchQuery]);
+
+  const groupedSections = useMemo(() => {
+    const high = CATALOG_PRODUCTS.filter(p => p.risk === 'Yüksek Risk');
+    const medium = CATALOG_PRODUCTS.filter(p => p.risk === 'Orta Risk');
+    const safe = CATALOG_PRODUCTS.filter(p => p.risk === 'Güvenli');
+
+    return [
+      {title: 'Yüksek Alerjen Riski', data: high},
+      {title: 'Orta / Eser Miktar Riski', data: medium},
+      {title: 'Güvenli Ürünler', data: safe},
+    ].filter(sec => sec.data.length > 0);
+  }, []);
+
+  // --- 12. HAFTA STATE'LERİ (Firebase Auth + Firestore CRUD) ---
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+
+  const [fsProductName, setFsProductName] = useState('');
+  const [fsAllergenNote, setFsAllergenNote] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [records, setRecords] = useState<FirestoreRecord[]>([]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, currentUser => {
+      setUser(currentUser);
+      setAuthLoading(false);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setRecords([]);
+      return;
+    }
+
+    const q = query(
+      collection(db, 'purescan_records'),
+      where('userId', '==', user.uid),
+      orderBy('createdAt', 'desc'),
+    );
+
+    const unsub = onSnapshot(
+      q,
+      snap => {
+        const list: FirestoreRecord[] = snap.docs.map(d => ({
+          id: d.id,
+          productName: d.data().productName ?? '',
+          allergenNote: d.data().allergenNote ?? '',
+          isSafe: Boolean(d.data().isSafe),
+          userId: d.data().userId ?? '',
+        }));
+        setRecords(list);
+      },
+      err => {
+        console.warn('Firestore okuma hatası:', err.message);
+      },
+    );
+
+    return unsub;
+  }, [user]);
 
   const focusNameInput = () => {
     (nameInputRef.current as {focus?: () => void} | null)?.focus?.();
@@ -200,6 +384,122 @@ export default function App() {
       })
     : [];
 
+  // 12. HAFTA İŞLEMLERİ
+  const handleRegister = async () => {
+    if (!email.trim() || password.length < 6) {
+      Alert.alert('Hata', 'Geçerli e-posta ve en az 6 karakter şifre girin.');
+      return;
+    }
+    try {
+      await createUserWithEmailAndPassword(auth, email.trim(), password);
+      Alert.alert('Başarılı', 'Kayıt tamamlandı ve giriş yapıldı.');
+    } catch (err: unknown) {
+      Alert.alert(
+        'Kayıt Hatası',
+        err instanceof Error ? err.message : 'Kayıt başarısız.',
+      );
+    }
+  };
+
+  const handleLogin = async () => {
+    if (!email.trim() || !password) {
+      Alert.alert('Hata', 'E-posta ve şifre girin.');
+      return;
+    }
+    try {
+      await signInWithEmailAndPassword(auth, email.trim(), password);
+    } catch (err: unknown) {
+      Alert.alert(
+        'Giriş Hatası',
+        err instanceof Error ? err.message : 'Giriş başarısız.',
+      );
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await signOut(auth);
+      setEditingId(null);
+      setFsProductName('');
+      setFsAllergenNote('');
+    } catch (err: unknown) {
+      Alert.alert(
+        'Çıkış Hatası',
+        err instanceof Error ? err.message : 'Çıkış yapılamadı.',
+      );
+    }
+  };
+
+  const handleSaveOrUpdateRecord = async () => {
+    if (!user) {
+      return;
+    }
+    if (!fsProductName.trim() || !fsAllergenNote.trim()) {
+      Alert.alert('Uyarı', 'Ürün adı ve alerjen bilgisini doldurun.');
+      return;
+    }
+
+    try {
+      if (editingId) {
+        await updateDoc(doc(db, 'purescan_records', editingId), {
+          productName: fsProductName.trim(),
+          allergenNote: fsAllergenNote.trim(),
+        });
+        setEditingId(null);
+      } else {
+        await addDoc(collection(db, 'purescan_records'), {
+          productName: fsProductName.trim(),
+          allergenNote: fsAllergenNote.trim(),
+          isSafe: false,
+          userId: user.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+      setFsProductName('');
+      setFsAllergenNote('');
+    } catch (err: unknown) {
+      Alert.alert(
+        'Firestore Hatası',
+        err instanceof Error ? err.message : 'İşlem başarısız.',
+      );
+    }
+  };
+
+  const handleToggleSafe = async (item: FirestoreRecord) => {
+    try {
+      await updateDoc(doc(db, 'purescan_records', item.id), {
+        isSafe: !item.isSafe,
+      });
+    } catch (err: unknown) {
+      Alert.alert(
+        'Güncelleme Hatası',
+        err instanceof Error ? err.message : 'Durum güncellenemedi.',
+      );
+    }
+  };
+
+  const handleStartEdit = (item: FirestoreRecord) => {
+    setEditingId(item.id);
+    setFsProductName(item.productName);
+    setFsAllergenNote(item.allergenNote);
+  };
+
+  const handleDeleteRecord = async (id: string) => {
+    try {
+      await deleteDoc(doc(db, 'purescan_records', id));
+      if (editingId === id) {
+        setEditingId(null);
+        setFsProductName('');
+        setFsAllergenNote('');
+      }
+    } catch (err: unknown) {
+      Alert.alert(
+        'Silme Hatası',
+        err instanceof Error ? err.message : 'Kayıt silinemedi.',
+      );
+    }
+  };
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <TouchableWithoutFeedback onPress={Keyboard.dismiss} accessible={false}>
@@ -210,163 +510,420 @@ export default function App() {
             contentContainerStyle={styles.container}
             keyboardShouldPersistTaps="handled"
             refreshControl={
-              <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={handleRefresh}
+                enabled={activeTab === 'w9_10'}
+              />
             }>
             <Text style={styles.title}>PureScan</Text>
             <Text style={styles.subtitle}>
-              9. Hafta Alerjen Formu + 10. Hafta API & Yenileme
+              9-10. Hafta Form & API • 11. Hafta Listeler • 12. Hafta Firebase
             </Text>
 
-            <View style={styles.card}>
-              <Text style={styles.sectionHeading}>1. Alerjen Kurali Ekle</Text>
-
-              <Text style={styles.label}>Alerjen / Yasakli Madde Adi *</Text>
-              <TextInput
-                ref={nameInputRef}
-                style={[styles.input, errors.name ? styles.inputError : null]}
-                placeholder="Orn: Yer Fistigi, Gluten, Sut"
-                placeholderTextColor="#888888"
-                value={name}
-                onChangeText={text => {
-                  setName(text);
-                  if (errors.name) {
-                    setErrors(prev => ({...prev, name: undefined}));
-                  }
-                }}
-                returnKeyType="next"
-              />
-              {errors.name ? (
-                <Text style={styles.errorText}>{errors.name}</Text>
-              ) : null}
-
-              <Text style={styles.label}>Icerik / Etiket Anahtar Kelimeleri *</Text>
-              <TextInput
-                style={[
-                  styles.input,
-                  errors.keywords ? styles.inputError : null,
-                ]}
-                placeholder="Orn: milk, sut, gluten, peanut"
-                placeholderTextColor="#888888"
-                value={keywords}
-                onChangeText={text => {
-                  setKeywords(text);
-                  if (errors.keywords) {
-                    setErrors(prev => ({...prev, keywords: undefined}));
-                  }
-                }}
-                returnKeyType="done"
-                onSubmitEditing={handleSave}
-              />
-              {errors.keywords ? (
-                <Text style={styles.errorText}>{errors.keywords}</Text>
-              ) : null}
-
-              <Text style={styles.label}>Hassasiyet / Risk Seviyesi</Text>
-              <View style={styles.riskRow}>
-                <Pressable
-                  style={[
-                    styles.riskButton,
-                    riskLevel === 'High' && styles.riskButtonActive,
-                  ]}
-                  onPress={() => setRiskLevel('High')}>
-                  <Text
-                    style={[
-                      styles.riskText,
-                      riskLevel === 'High' && styles.riskTextActive,
-                    ]}>
-                    Yuksek Risk
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  style={[
-                    styles.riskButton,
-                    riskLevel === 'Medium' && styles.riskButtonActive,
-                  ]}
-                  onPress={() => setRiskLevel('Medium')}>
-                  <Text
-                    style={[
-                      styles.riskText,
-                      riskLevel === 'Medium' && styles.riskTextActive,
-                    ]}>
-                    Dikkat / Iz Miktar
-                  </Text>
-                </Pressable>
-              </View>
-
-              <Pressable style={styles.submitButton} onPress={handleSave}>
-                <Text style={styles.submitText}>Kaydet ve Dogrula</Text>
-              </Pressable>
-            </View>
-
-            <View style={styles.listSection}>
-              <Text style={styles.listTitle}>
-                Eklenen Kurallar ({savedItems.length})
-              </Text>
-              {savedItems.map(item => (
-                <View key={item.id} style={styles.itemCard}>
-                  <Text style={styles.itemTitle}>
-                    {item.name} -{' '}
-                    {item.riskLevel === 'High' ? 'Yuksek Risk' : 'Dikkat'}
-                  </Text>
-                  <Text style={styles.itemSub}>Anahtarlar: {item.keywords}</Text>
-                </View>
-              ))}
-            </View>
-
-            <View style={[styles.card, styles.apiCard]}>
-              <Text style={styles.sectionHeading}>
-                2. Urun Sorgula (Open Food Facts)
-              </Text>
-              <Text style={styles.label}>Barkod Numarasi</Text>
-              <TextInput
-                ref={barcodeInputRef}
-                style={styles.input}
-                value={barcode}
-                onChangeText={setBarcode}
-                keyboardType="numeric"
-                placeholder="8-14 haneli barkod"
-                placeholderTextColor="#888888"
-                onSubmitEditing={() => void fetchProduct(barcode, false)}
-              />
-
+            <View style={styles.tabRow}>
               <Pressable
-                style={styles.apiButton}
-                onPress={() => void fetchProduct(barcode, false)}
-                disabled={loading}>
-                <Text style={styles.submitText}>
-                  {loading ? 'Yukleniyor...' : 'API ile Urun Getir'}
+                style={[styles.tabBtn, activeTab === 'w9_10' && styles.tabBtnActive]}
+                onPress={() => setActiveTab('w9_10')}>
+                <Text
+                  style={[
+                    styles.tabText,
+                    activeTab === 'w9_10' && styles.tabTextActive,
+                  ]}>
+                  9-10. Hafta
                 </Text>
               </Pressable>
 
-              {loading ? (
-                <View style={styles.centerBox}>
-                  <ActivityIndicator size="large" color="#0F766E" />
-                  <Text style={styles.itemSub}>Urun verisi cekiliyor...</Text>
-                </View>
-              ) : null}
+              <Pressable
+                style={[styles.tabBtn, activeTab === 'w11' && styles.tabBtnActive]}
+                onPress={() => setActiveTab('w11')}>
+                <Text
+                  style={[
+                    styles.tabText,
+                    activeTab === 'w11' && styles.tabTextActive,
+                  ]}>
+                  11. Hafta
+                </Text>
+              </Pressable>
 
-              {!loading && apiError ? (
-                <View style={styles.apiErrorBox}>
-                  <Text style={styles.errorText}>{apiError}</Text>
-                </View>
-              ) : null}
-
-              {!loading && !apiError && product ? (
-                <View style={styles.resultBox}>
-                  <Text style={styles.itemTitle}>{product.productName}</Text>
-                  <Text style={styles.itemSub}>Marka: {product.brands}</Text>
-                  <Text style={styles.itemSub}>
-                    Icerik: {product.ingredientsText}
-                  </Text>
-                  <Text style={styles.matchText}>
-                    {matchedRisks.length > 0
-                      ? `Risk Bulundu: ${matchedRisks.map(r => r.name).join(', ')}`
-                      : 'Kayitli kurallarla eslesen risk bulunamadi.'}
-                  </Text>
-                </View>
-              ) : null}
+              <Pressable
+                style={[styles.tabBtn, activeTab === 'w12' && styles.tabBtnActive]}
+                onPress={() => setActiveTab('w12')}>
+                <Text
+                  style={[
+                    styles.tabText,
+                    activeTab === 'w12' && styles.tabTextActive,
+                  ]}>
+                  12. Hafta
+                </Text>
+              </Pressable>
             </View>
+
+            {/* ==================== 9. VE 10. HAFTA ==================== */}
+            {activeTab === 'w9_10' ? (
+              <>
+                <View style={styles.card}>
+                  <Text style={styles.sectionHeading}>1. Alerjen Kurali Ekle</Text>
+
+                  <Text style={styles.label}>Alerjen / Yasakli Madde Adi *</Text>
+                  <TextInput
+                    ref={nameInputRef}
+                    style={[styles.input, errors.name ? styles.inputError : null]}
+                    placeholder="Orn: Yer Fistigi, Gluten, Sut"
+                    placeholderTextColor="#888888"
+                    value={name}
+                    onChangeText={text => {
+                      setName(text);
+                      if (errors.name) {
+                        setErrors(prev => ({...prev, name: undefined}));
+                      }
+                    }}
+                    returnKeyType="next"
+                  />
+                  {errors.name ? (
+                    <Text style={styles.errorText}>{errors.name}</Text>
+                  ) : null}
+
+                  <Text style={styles.label}>Icerik / Etiket Anahtar Kelimeleri *</Text>
+                  <TextInput
+                    style={[
+                      styles.input,
+                      errors.keywords ? styles.inputError : null,
+                    ]}
+                    placeholder="Orn: milk, sut, gluten, peanut"
+                    placeholderTextColor="#888888"
+                    value={keywords}
+                    onChangeText={text => {
+                      setKeywords(text);
+                      if (errors.keywords) {
+                        setErrors(prev => ({...prev, keywords: undefined}));
+                      }
+                    }}
+                    returnKeyType="done"
+                    onSubmitEditing={handleSave}
+                  />
+                  {errors.keywords ? (
+                    <Text style={styles.errorText}>{errors.keywords}</Text>
+                  ) : null}
+
+                  <Text style={styles.label}>Hassasiyet / Risk Seviyesi</Text>
+                  <View style={styles.riskRow}>
+                    <Pressable
+                      style={[
+                        styles.riskButton,
+                        riskLevel === 'High' && styles.riskButtonActive,
+                      ]}
+                      onPress={() => setRiskLevel('High')}>
+                      <Text
+                        style={[
+                          styles.riskText,
+                          riskLevel === 'High' && styles.riskTextActive,
+                        ]}>
+                        Yuksek Risk
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      style={[
+                        styles.riskButton,
+                        riskLevel === 'Medium' && styles.riskButtonActive,
+                      ]}
+                      onPress={() => setRiskLevel('Medium')}>
+                      <Text
+                        style={[
+                          styles.riskText,
+                          riskLevel === 'Medium' && styles.riskTextActive,
+                        ]}>
+                        Dikkat / Iz Miktar
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  <Pressable style={styles.submitButton} onPress={handleSave}>
+                    <Text style={styles.submitText}>Kaydet ve Dogrula</Text>
+                  </Pressable>
+                </View>
+
+                <View style={styles.listSection}>
+                  <Text style={styles.listTitle}>
+                    Eklenen Kurallar ({savedItems.length})
+                  </Text>
+                  {savedItems.map(item => (
+                    <View key={item.id} style={styles.itemCard}>
+                      <Text style={styles.itemTitle}>
+                        {item.name} -{' '}
+                        {item.riskLevel === 'High' ? 'Yuksek Risk' : 'Dikkat'}
+                      </Text>
+                      <Text style={styles.itemSub}>
+                        Anahtarlar: {item.keywords}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+
+                <View style={[styles.card, styles.apiCard]}>
+                  <Text style={styles.sectionHeading}>
+                    2. Urun Sorgula (Open Food Facts)
+                  </Text>
+                  <Text style={styles.label}>Barkod Numarasi</Text>
+                  <TextInput
+                    ref={barcodeInputRef}
+                    style={styles.input}
+                    value={barcode}
+                    onChangeText={setBarcode}
+                    keyboardType="numeric"
+                    placeholder="8-14 haneli barkod"
+                    placeholderTextColor="#888888"
+                    onSubmitEditing={() => void fetchProduct(barcode, false)}
+                  />
+
+                  <Pressable
+                    style={styles.apiButton}
+                    onPress={() => void fetchProduct(barcode, false)}
+                    disabled={loading}>
+                    <Text style={styles.submitText}>
+                      {loading ? 'Yukleniyor...' : 'API ile Urun Getir'}
+                    </Text>
+                  </Pressable>
+
+                  {loading ? (
+                    <View style={styles.centerBox}>
+                      <ActivityIndicator size="large" color="#0F766E" />
+                      <Text style={styles.itemSub}>Urun verisi cekiliyor...</Text>
+                    </View>
+                  ) : null}
+
+                  {!loading && apiError ? (
+                    <View style={styles.apiErrorBox}>
+                      <Text style={styles.errorText}>{apiError}</Text>
+                    </View>
+                  ) : null}
+
+                  {!loading && !apiError && product ? (
+                    <View style={styles.resultBox}>
+                      <Text style={styles.itemTitle}>{product.productName}</Text>
+                      <Text style={styles.itemSub}>Marka: {product.brands}</Text>
+                      <Text style={styles.itemSub}>
+                        Icerik: {product.ingredientsText}
+                      </Text>
+                      <Text style={styles.matchText}>
+                        {matchedRisks.length > 0
+                          ? `Risk Bulundu: ${matchedRisks
+                              .map(r => r.name)
+                              .join(', ')}`
+                          : 'Kayitli kurallarla eslesen risk bulunamadi.'}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </>
+            ) : null}
+
+            {/* ==================== 11. HAFTA: LISTELER ==================== */}
+            {activeTab === 'w11' ? (
+              <>
+                <View style={styles.card}>
+                  <Text style={styles.sectionHeading}>
+                    FlatList + Arama Filtresi
+                  </Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Ürün, marka, barkod veya alerjen ara..."
+                    placeholderTextColor="#888888"
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                  />
+
+                  <FlatList
+                    data={filteredCatalog}
+                    keyExtractor={item => item.id}
+                    scrollEnabled={false}
+                    style={{marginTop: 12}}
+                    ListEmptyComponent={
+                      <Text style={styles.emptyText}>
+                        Aramayla eşleşen ürün bulunamadı.
+                      </Text>
+                    }
+                    renderItem={({item}) => (
+                      <View style={styles.itemCard}>
+                        <Text style={styles.itemTitle}>
+                          {item.name} ({item.risk})
+                        </Text>
+                        <Text style={styles.itemSub}>
+                          Marka: {item.brand} • Barkod: {item.barcode}
+                        </Text>
+                        <Text style={styles.itemSub}>
+                          Alerjenler: {item.allergens.join(', ')}
+                        </Text>
+                      </View>
+                    )}
+                  />
+                </View>
+
+                <View style={[styles.card, styles.apiCard]}>
+                  <Text style={styles.sectionHeading}>
+                    SectionList (Risk Gruplarına Göre)
+                  </Text>
+                  <SectionList
+                    sections={groupedSections}
+                    keyExtractor={item => `sec-${item.id}`}
+                    scrollEnabled={false}
+                    renderSectionHeader={({section: {title}}) => (
+                      <View style={styles.sectionHeaderBox}>
+                        <Text style={styles.sectionHeaderText}>{title}</Text>
+                      </View>
+                    )}
+                    renderItem={({item}) => (
+                      <View style={styles.sectionItem}>
+                        <Text style={styles.itemTitle}>{item.name}</Text>
+                        <Text style={styles.itemSub}>
+                          {item.allergens.join(' • ')}
+                        </Text>
+                      </View>
+                    )}
+                  />
+                </View>
+              </>
+            ) : null}
+
+            {/* ==================== 12. HAFTA: FIREBASE ==================== */}
+            {activeTab === 'w12' ? (
+              <View style={styles.card}>
+                {authLoading ? (
+                  <View style={styles.centerBox}>
+                    <ActivityIndicator size="large" color="#0F766E" />
+                    <Text style={styles.itemSub}>Oturum kontrol ediliyor...</Text>
+                  </View>
+                ) : !user ? (
+                  <>
+                    <Text style={styles.sectionHeading}>
+                      Firebase Giriş / Kayıt
+                    </Text>
+
+                    <Text style={styles.label}>E-posta</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="ornek@mail.com"
+                      placeholderTextColor="#888888"
+                      autoCapitalize="none"
+                      keyboardType="email-address"
+                      value={email}
+                      onChangeText={setEmail}
+                    />
+
+                    <Text style={styles.label}>Şifre</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="En az 6 karakter"
+                      placeholderTextColor="#888888"
+                      secureTextEntry
+                      value={password}
+                      onChangeText={setPassword}
+                    />
+
+                    <View style={styles.riskRow}>
+                      <Pressable style={styles.submitButton} onPress={handleLogin}>
+                        <Text style={styles.submitText}>Giriş Yap</Text>
+                      </Pressable>
+                      <Pressable style={styles.apiButton} onPress={handleRegister}>
+                        <Text style={styles.submitText}>Kayıt Ol</Text>
+                      </Pressable>
+                    </View>
+                  </>
+                ) : (
+                  <>
+                    <View style={styles.userBar}>
+                      <Text style={styles.userEmail} numberOfLines={1}>
+                        {user.email}
+                      </Text>
+                      <Pressable style={styles.logoutBtn} onPress={handleLogout}>
+                        <Text style={styles.logoutText}>Çıkış Yap</Text>
+                      </Pressable>
+                    </View>
+
+                    <Text style={styles.sectionHeading}>
+                      {editingId
+                        ? 'Firestore Kaydını Güncelle'
+                        : 'Firestore’a Yeni Kayıt Ekle'}
+                    </Text>
+
+                    <Text style={styles.label}>Ürün Adı</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="Örn: Fındıklı Gofret"
+                      placeholderTextColor="#888888"
+                      value={fsProductName}
+                      onChangeText={setFsProductName}
+                    />
+
+                    <Text style={styles.label}>Alerjen / Not</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="Örn: Fındık, süt tozu"
+                      placeholderTextColor="#888888"
+                      value={fsAllergenNote}
+                      onChangeText={setFsAllergenNote}
+                    />
+
+                    <View style={styles.riskRow}>
+                      <Pressable
+                        style={styles.submitButton}
+                        onPress={handleSaveOrUpdateRecord}>
+                        <Text style={styles.submitText}>
+                          {editingId ? 'Güncelle' : 'Ekle'}
+                        </Text>
+                      </Pressable>
+                      {editingId ? (
+                        <Pressable
+                          style={styles.cancelBtn}
+                          onPress={() => {
+                            setEditingId(null);
+                            setFsProductName('');
+                            setFsAllergenNote('');
+                          }}>
+                          <Text style={styles.cancelText}>İptal</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+
+                    <Text style={[styles.listTitle, {marginTop: 20}]}>
+                      Firestore Kayıtları ({records.length})
+                    </Text>
+
+                    {records.length === 0 ? (
+                      <Text style={styles.emptyText}>Henüz kayıt yok.</Text>
+                    ) : (
+                      records.map(item => (
+                        <View key={item.id} style={styles.itemCard}>
+                          <Text style={styles.itemTitle}>
+                            {item.productName} —{' '}
+                            {item.isSafe ? 'Güvenli' : 'Riskli'}
+                          </Text>
+                          <Text style={styles.itemSub}>{item.allergenNote}</Text>
+                          <View style={styles.actionRow}>
+                            <Pressable
+                              style={styles.smallBtn}
+                              onPress={() => handleToggleSafe(item)}>
+                              <Text style={styles.smallBtnText}>Durum Değiştir</Text>
+                            </Pressable>
+                            <Pressable
+                              style={styles.smallBtn}
+                              onPress={() => handleStartEdit(item)}>
+                              <Text style={styles.smallBtnText}>Düzenle</Text>
+                            </Pressable>
+                            <Pressable
+                              style={styles.deleteBtn}
+                              onPress={() => handleDeleteRecord(item.id)}>
+                              <Text style={styles.deleteBtnText}>Sil</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      ))
+                    )}
+                  </>
+                )}
+              </View>
+            ) : null}
           </ScrollView>
         </KeyboardAvoidingView>
       </TouchableWithoutFeedback>
@@ -392,10 +949,33 @@ const styles = StyleSheet.create({
     color: '#111827',
   },
   subtitle: {
-    fontSize: 14,
+    fontSize: 13,
     color: '#4B5563',
     marginTop: 4,
-    marginBottom: 18,
+    marginBottom: 14,
+  },
+  tabRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 16,
+  },
+  tabBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 8,
+    backgroundColor: '#E5E7EB',
+    alignItems: 'center',
+  },
+  tabBtnActive: {
+    backgroundColor: '#0F766E',
+  },
+  tabText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  tabTextActive: {
+    color: '#FFFFFF',
   },
   card: {
     backgroundColor: '#FFFFFF',
@@ -464,18 +1044,33 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
   },
   submitButton: {
-    marginTop: 18,
+    flex: 1,
+    marginTop: 14,
     backgroundColor: '#0F766E',
     paddingVertical: 13,
     borderRadius: 10,
     alignItems: 'center',
   },
   apiButton: {
+    flex: 1,
     marginTop: 14,
     backgroundColor: '#1D4ED8',
     paddingVertical: 13,
     borderRadius: 10,
     alignItems: 'center',
+  },
+  cancelBtn: {
+    marginTop: 14,
+    backgroundColor: '#E5E7EB',
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    borderRadius: 10,
+    justifyContent: 'center',
+  },
+  cancelText: {
+    color: '#1F2937',
+    fontWeight: '700',
+    fontSize: 14,
   },
   submitText: {
     color: '#FFFFFF',
@@ -498,6 +1093,8 @@ const styles = StyleSheet.create({
     marginBottom: 8,
     borderLeftWidth: 4,
     borderLeftColor: '#0F766E',
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
   },
   itemTitle: {
     fontSize: 15,
@@ -535,5 +1132,88 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: '#0F766E',
+  },
+  sectionHeaderBox: {
+    backgroundColor: '#E6FFFA',
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    marginTop: 12,
+    marginBottom: 6,
+  },
+  sectionHeaderText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0F766E',
+  },
+  sectionItem: {
+    backgroundColor: '#F9FAFB',
+    padding: 10,
+    borderRadius: 8,
+    marginBottom: 6,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+  },
+  userBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: '#F0FDFA',
+    padding: 10,
+    borderRadius: 8,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#CCFBF1',
+  },
+  userEmail: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#0F766E',
+  },
+  logoutBtn: {
+    backgroundColor: '#DC2626',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+  },
+  logoutText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  actionRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  smallBtn: {
+    backgroundColor: '#EFF6FF',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+  },
+  smallBtnText: {
+    color: '#1D4ED8',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  deleteBtn: {
+    backgroundColor: '#FEF2F2',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+  },
+  deleteBtnText: {
+    color: '#DC2626',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  emptyText: {
+    fontSize: 13,
+    color: '#6B7280',
+    textAlign: 'center',
+    marginVertical: 12,
   },
 });
