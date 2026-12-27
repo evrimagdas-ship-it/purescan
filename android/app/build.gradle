@@ -1,5 +1,5 @@
 apply plugin: "com.android.application"
-apply plugin: "org.jetbrains.kotlin.android"
+//apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
 
 /**
@@ -92,15 +92,23 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        release {
+            if (project.hasProperty('PURESCAN_STORE_FILE')) {
+                storeFile file(PURESCAN_STORE_FILE)
+                storePassword project.findProperty('PURESCAN_STORE_PASSWORD') ?: ''
+                keyAlias project.findProperty('PURESCAN_KEY_ALIAS') ?: ''
+                keyPassword project.findProperty('PURESCAN_KEY_PASSWORD') ?: ''
+            }
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.hasProperty('release') && project.hasProperty('PURESCAN_STORE_FILE')
+                ? signingConfigs.release
+                : signingConfigs.debug
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
@@ -111,9 +119,15 @@ dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
 
-    if (hermesEnabled.toBoolean()) {
+    def useHermes = (project.findProperty("hermesEnabled") ?: "true").toString().toBoolean()
+    if (useHermes) {
         implementation("com.facebook.react:hermes-android")
     } else {
         implementation jscFlavor
     }
+gradle.beforeProject { project ->
+    if (project.name == 'react-native-async-storage_async-storage') {
+        project.buildscript.configurations.all { resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds' }
+    }
+}
 }
